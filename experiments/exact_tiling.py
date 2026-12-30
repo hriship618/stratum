@@ -88,6 +88,41 @@ def compute_global_stats(model, x, tile_size, halo = 1):
     var = torch.clamp(sum_sq_feat / count - mean ** 2, min=0.0)    
     return mean, var
 
+def normalized_tiling_inf(model, x, tile_size, halo):
+    B, C, H, W = x.shape
+    output = torch.empty_like(x)
+
+    with torch.inference_mode():
+        mean, var = compute_global_stats(model, x, tile_size)
+        eps = model.net[1].eps
+
+        for i in range(0, H, tile_size):
+            for j in range(0, W, tile_size):
+                y_end = min(i + tile_size, H)
+                x_end = min(j + tile_size, W)
+
+                iny0 = max(i - halo, 0)
+                inx0 = max(j - halo, 0)
+                iny1 = min(y_end + halo, H)
+                inx1 = min(x_end + halo, W)
+
+                #first convolution
+                features = model.net[0](x[:, :, iny0:iny1, inx0:inx1])
+
+                #normalize using global stats
+                normalized = (features - mean) / torch.sqrt(var + eps)
+                normalized = normalized.to(features.dtype)
+
+                #remaining layers, skipping InstanceNorm
+                tile = model.net[2:](normalized)
+
+                # crop and assemble
+                output[:, :, i:y_end, j:x_end] = tile[
+                    :, :, i-iny0:y_end-iny0, j-inx0:x_end-inx0
+                ]
+
+    return output
+
 def main():
     torch.manual_seed(42) 
     model = SimpleCNN(); 
@@ -144,6 +179,16 @@ def main():
 
     print("Mean max error:", (mean - ref_mean).abs().max().item())
     print("Variance max error:", (var - ref_var).abs().max().item())
+
+    with torch.inference_mode():
+        ref = norm_model(input_tensor)
+        result = normalized_tiling_inf(norm_model, input_tensor, 64, 3)
+
+    error = (ref - result).abs()
+
+    print("Global norm mean error:", error.mean().item())
+    print("Global norm max error:", error.max().item())
+    print("Equivalent:", torch.allclose(ref, result, atol=1e-6, rtol=1e-5))
 
 if __name__ == "__main__":
     main()
