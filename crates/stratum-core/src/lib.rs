@@ -1,3 +1,4 @@
+#[derive(Clone, Copy)]
 pub struct Interval {
     pub start: i64,
     pub end: i64,
@@ -10,6 +11,7 @@ pub struct ConvParams {
     pub dilation: i64,
 }
 
+#[derive(Clone, Copy)]
 pub struct Region2D {
     pub y: Interval,
     pub x: Interval,
@@ -19,6 +21,7 @@ pub struct Conv2DParams { //for each axis
     pub y: ConvParams,
     pub x: ConvParams,
 }
+
 
 impl Interval {
     pub fn new(start: i64, end: i64) -> Self {
@@ -52,6 +55,10 @@ impl ConvParams {
 
         Interval::new(in_start, in_end)
     }
+
+    pub fn output_size(&self, input_size: i64) -> i64 {
+        ((input_size + 2 * self.padding - self.dilation * (self.kernel - 1) - 1) / self.stride) + 1
+    }
 }
 impl Region2D {
     pub fn clip(&self, height: i64, width: i64) -> Region2D {
@@ -68,6 +75,22 @@ impl Conv2DParams {
         let x = self.x.required_input(&output.x);
         Region2D { y, x }
     }
+    pub fn output_shape(&self, height: i64, width: i64) -> (i64, i64) {
+        let out_height = self.y.output_size(height);
+        let out_width = self.x.output_size(width);
+        (out_height, out_width)
+    }
+}
+
+pub fn required_input_for_multiple(
+    layers: &[Conv2DParams],
+    output: &Region2D,
+) -> Region2D {
+    let mut current_output = *output;
+    for layer in layers.iter().rev() {
+        current_output = layer.required_input(&current_output);
+    }
+    current_output
 }
 
 #[cfg(test)]
@@ -138,5 +161,30 @@ mod tests {
 
         assert!(outside.is_empty());
         assert_eq!(outside.start, 512);
+    }
+    #[test]
+    fn test_multiple_convolutions() {
+        let layers: Vec<Conv2DParams> = (0..3)
+            .map(|_| Conv2DParams {
+                y: ConvParams {
+                    kernel: 3, stride: 1, padding: 1, dilation: 1,
+                },
+                x: ConvParams {
+                    kernel: 3, stride: 1, padding: 1, dilation: 1,
+                },
+            })
+            .collect();
+
+        let output = Region2D {
+            y: Interval::new(64, 128),
+            x: Interval::new(64, 128),
+        };
+
+        let input = required_input_for_multiple(&layers, &output);
+
+        assert_eq!(input.y.start, 61);
+        assert_eq!(input.y.end, 131);
+        assert_eq!(input.x.start, 61);
+        assert_eq!(input.x.end, 131);
     }
 }
