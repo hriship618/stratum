@@ -34,6 +34,13 @@ impl Interval {
     pub fn is_empty(&self) -> bool {
         self.start == self.end
     }
+    pub fn clip(&self, size: i64) -> Interval {
+        // Restrict the interval to [0, size)
+        assert!(size >= 0);
+        let start = self.start.max(0).min(size);
+        let end = self.end.max(0).min(size);
+        Interval::new(start, end)
+    }
 }
 
 impl ConvParams {
@@ -44,6 +51,14 @@ impl ConvParams {
         let in_end = (out_end - 1) * self.stride - self.padding + self.dilation * (self.kernel - 1) + 1;
 
         Interval::new(in_start, in_end)
+    }
+}
+impl Region2D {
+    pub fn clip(&self, height: i64, width: i64) -> Region2D {
+        // Clip both axes independently
+        let y = self.y.clip(height);
+        let x = self.x.clip(width);
+        Region2D { y, x }
     }
 }
 
@@ -110,5 +125,18 @@ mod tests {
         assert_eq!(input.y.end, 21);
         assert_eq!(input.x.start, 18);
         assert_eq!(input.x.end, 41);
+    }
+    #[test]
+    fn test_clip() {
+        let interval = Interval::new(-3, 515);
+        let clipped = interval.clip(512);
+
+        assert_eq!(clipped.start, 0);
+        assert_eq!(clipped.end, 512);
+
+        let outside = Interval::new(520, 530).clip(512);
+
+        assert!(outside.is_empty());
+        assert_eq!(outside.start, 512);
     }
 }
