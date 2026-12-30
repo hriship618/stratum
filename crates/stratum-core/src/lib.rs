@@ -22,6 +22,15 @@ pub struct Conv2DParams { //for each axis
     pub x: ConvParams,
 }
 
+pub struct LayerPlan {
+    pub input: Region2D,
+    pub output: Region2D,
+}
+
+pub struct TilePlan {
+    pub output: Region2D,
+    pub layers: Vec<LayerPlan>,
+}
 
 impl Interval {
     pub fn new(start: i64, end: i64) -> Self {
@@ -91,6 +100,103 @@ pub fn required_input_for_multiple(
         current_output = layer.required_input(&current_output);
     }
     current_output
+}
+
+//multiple convolution output shapes
+pub fn infer_shapes(
+    layers: &[Conv2DParams],
+    height: i64,
+    width: i64,
+) -> Vec<(i64, i64)> {
+    let mut shapes = Vec::with_capacity(layers.len() + 1);
+    shapes.push((height, width));
+    let (mut current_height, mut current_width) = (height, width);
+
+    for layer in layers {
+        let shape = layer.output_shape(current_height, current_width);
+        shapes.push(shape);
+        current_height = shape.0;
+        current_width = shape.1;
+    }
+
+    shapes
+}
+
+pub fn plan_tile(
+    layers: &[Conv2DParams],
+    height: i64,
+    width: i64,
+    output: &Region2D,
+) -> Vec<LayerPlan> {
+    let shapes = infer_shapes(layers, height, width);
+    let mut current_output = *output;
+    let mut plans = Vec::with_capacity(layers.len());
+
+    for (i, layer) in layers.iter().enumerate().rev() {
+        let required = layer.required_input(&current_output);
+        let clipped = required.clip(shapes[i].0, shapes[i].1);
+
+        plans.push(LayerPlan {
+            input: clipped,
+            output: current_output,
+        });
+
+        current_output = clipped;
+    }
+
+    plans.reverse();
+    plans
+}
+
+pub fn generate_tiles(
+    height: i64,
+    width: i64,
+    tile_height: i64,
+    tile_width: i64,
+) -> Vec<Region2D> {
+    assert!(tile_height > 0 && tile_width > 0);
+    assert!(height >= 0 && width >= 0);
+
+    let mut tiles = Vec::new();
+
+    for y in (0..height).step_by(tile_height as usize) {
+        for x in (0..width).step_by(tile_width as usize) {
+            let y_end = (y + tile_height).min(height);
+            let x_end = (x + tile_width).min(width);
+
+            tiles.push(Region2D {
+                y: Interval::new(y, y_end),
+                x: Interval::new(x, x_end),
+            });
+        }
+    }
+
+    tiles
+}
+
+pub fn plan_network(
+    layers: &[Conv2DParams],
+    height: i64,
+    width: i64,
+    tile_height: i64,
+    tile_width: i64,
+) -> Vec<TilePlan> {
+    let mut plans = Vec::new();
+    let shapes = infer_shapes(layers, height, width);
+    let (out_height, out_width) = *shapes.last().unwrap();
+
+    let tiles = generate_tiles(
+        out_height, out_width, tile_height, tile_width
+);
+    for tile in tiles {
+        let layers_plan = plan_tile(layers, height, width, &tile);
+        plans.push(TilePlan {
+            output: tile,
+            layers: layers_plan,
+        });
+    }
+
+    plans
 }
 
 #[cfg(test)]
@@ -186,5 +292,64 @@ mod tests {
         assert_eq!(input.y.end, 131);
         assert_eq!(input.x.start, 61);
         assert_eq!(input.x.end, 131);
+    }
+    #[test]
+    fn test_empty_chain() {
+        assert_eq!(
+            infer_shapes(&[], 512, 512),
+            vec![(512, 512)]
+        );
+    }
+    #[test]
+    fn test_plan_tile_boundary() {
+        let layers: Vec<Conv2DParams> = (0..3)
+            .map(|_| Conv2DParams {
+                y: ConvParams {
+                    kernel: 3,
+                    stride: 1,
+                    padding: 1,
+                    dilation: 1,
+                },
+                x: ConvParams {
+                    kernel: 3,
+                    stride: 1,
+                    padding: 1,
+                    dilation: 1,
+                },
+            })
+            .collect();
+
+        let output = Region2D {
+            y: Interval::new(0, 64),
+            x: Interval::new(0, 64),
+        };
+
+        let plans = plan_tile(&layers, 512, 512, &output);
+
+        assert_eq!(plans.len(), 3);
+
+        for (i, plan) in plans.iter().enumerate() {
+            assert_eq!(plan.input.y.start, 0);
+            assert_eq!(plan.input.x.start, 0);
+            assert_eq!(plan.input.y.end, 67 - i as i64);
+            assert_eq!(plan.input.x.end, 67 - i as i64);
+            assert_eq!(plan.output.y.end, 66 - i as i64);
+            assert_eq!(plan.output.x.end, 66 - i as i64);
+        }
+    }
+    #[test]
+    fn test_generate_tiles() {
+        let tiles = generate_tiles(512, 512, 64, 64);
+        assert_eq!(tiles.len(), 64);
+
+        let tiles = generate_tiles(150, 206, 64, 64);
+        assert_eq!(tiles.len(), 12);
+
+        let last = tiles.last().unwrap();
+
+        assert_eq!(last.y.start, 128);
+        assert_eq!(last.y.end, 150);
+        assert_eq!(last.x.start, 192);
+        assert_eq!(last.x.end, 206);
     }
 }
