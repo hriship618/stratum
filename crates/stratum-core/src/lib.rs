@@ -10,6 +10,16 @@ pub struct ConvParams {
     pub dilation: i64,
 }
 
+pub struct Region2D {
+    pub y: Interval,
+    pub x: Interval,
+}
+
+pub struct Conv2DParams { //for each axis
+    pub y: ConvParams,
+    pub x: ConvParams,
+}
+
 impl Interval {
     pub fn new(start: i64, end: i64) -> Self {
         assert!(start <= end);
@@ -34,6 +44,14 @@ impl ConvParams {
         let in_end = (out_end - 1) * self.stride - self.padding + self.dilation * (self.kernel - 1) + 1;
 
         Interval::new(in_start, in_end)
+    }
+}
+
+impl Conv2DParams {
+    pub fn required_input(&self, output: &Region2D) -> Region2D {
+        let y = self.y.required_input(&output.y);
+        let x = self.x.required_input(&output.x);
+        Region2D { y, x }
     }
 }
 
@@ -69,5 +87,28 @@ mod tests {
 
         assert_eq!(input.start, 19);
         assert_eq!(input.end, 40);
+    }
+    #[test]
+    fn test_required_input_2d() {
+        let conv = Conv2DParams {
+            y: ConvParams {
+                kernel: 3, stride: 1, padding: 1, dilation: 1,
+            },
+            x: ConvParams {
+                kernel: 5, stride: 2, padding: 2, dilation: 1,
+            },
+        };
+
+        let output = Region2D {
+            y: Interval::new(10, 20),
+            x: Interval::new(10, 20),
+        };
+
+        let input = conv.required_input(&output);
+
+        assert_eq!(input.y.start, 9);
+        assert_eq!(input.y.end, 21);
+        assert_eq!(input.x.start, 18);
+        assert_eq!(input.x.end, 41);
     }
 }
