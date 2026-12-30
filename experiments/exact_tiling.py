@@ -123,6 +123,23 @@ def normalized_tiling_inf(model, x, tile_size, halo):
 
     return output
 
+def compute_receptive_field(model):
+    r = 1
+    j = 1 
+
+    for layer in model.net:
+        if isinstance(layer, torch.nn.Conv2d):
+            k = layer.kernel_size[0]
+            d = layer.dilation[0]
+            s = layer.stride[0]
+            r = r + (k - 1) * d * j
+            j = j * s
+
+    
+    halo = (r-1) // 2;
+    return r, halo
+
+
 def main():
     torch.manual_seed(42) 
     model = SimpleCNN(); 
@@ -189,6 +206,17 @@ def main():
     print("Global norm mean error:", error.mean().item())
     print("Global norm max error:", error.max().item())
     print("Equivalent:", torch.allclose(ref, result, atol=1e-6, rtol=1e-5))
+
+    r, halo = compute_receptive_field(model)
+
+    print("Receptive field:", r)
+    print("Required halo:", halo)
+
+    exact_output = exact_tiling_inf(model, input_tensor, 64, halo)
+
+    print("Equivalent:", torch.allclose(
+        output_tensor, exact_output, atol=1e-6, rtol=1e-5
+    ))
 
 if __name__ == "__main__":
     main()
