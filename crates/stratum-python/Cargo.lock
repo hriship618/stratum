@@ -102,10 +102,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "stratum-core"
+version = "0.1.0"
+
+[[package]]
 name = "stratum_native"
 version = "0.1.0"
 dependencies = [
  "pyo3",
+ "stratum-core",
 ]
 
 [[package]]
