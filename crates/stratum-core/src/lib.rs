@@ -17,7 +17,8 @@ pub struct Region2D {
     pub x: Interval,
 }
 
-pub struct Conv2DParams { //for each axis
+pub struct Conv2DParams {
+    //for each axis
     pub y: ConvParams,
     pub x: ConvParams,
 }
@@ -25,11 +26,19 @@ pub struct Conv2DParams { //for each axis
 pub struct LayerPlan {
     pub input: Region2D,
     pub output: Region2D,
+    pub padding: Padding2D,
 }
 
 pub struct TilePlan {
     pub output: Region2D,
     pub layers: Vec<LayerPlan>,
+}
+
+pub struct Padding2D {
+    pub top: i64,
+    pub bottom: i64,
+    pub left: i64,
+    pub right: i64,
 }
 
 impl Interval {
@@ -58,9 +67,13 @@ impl Interval {
 impl ConvParams {
     pub fn required_input(&self, output: &Interval) -> Interval {
         assert!(!output.is_empty());
-        let Interval { start: out_start, end: out_end } = *output; 
+        let Interval {
+            start: out_start,
+            end: out_end,
+        } = *output;
         let in_start = out_start * self.stride - self.padding;
-        let in_end = (out_end - 1) * self.stride - self.padding + self.dilation * (self.kernel - 1) + 1;
+        let in_end =
+            (out_end - 1) * self.stride - self.padding + self.dilation * (self.kernel - 1) + 1;
 
         Interval::new(in_start, in_end)
     }
@@ -91,10 +104,24 @@ impl Conv2DParams {
     }
 }
 
-pub fn required_input_for_multiple(
-    layers: &[Conv2DParams],
-    output: &Region2D,
-) -> Region2D {
+impl Padding2D {
+    pub fn from_regions(required: &Region2D, clipped: &Region2D) -> Self {
+        // Calculate the padding by comparing the required and clipped regions
+        let top = clipped.y.start - required.y.start;
+        let bottom = required.y.end - clipped.y.end;
+        let left = clipped.x.start - required.x.start;
+        let right = required.x.end - clipped.x.end;
+
+        Self {
+            top,
+            bottom,
+            left,
+            right,
+        }
+    }
+}
+
+pub fn required_input_for_multiple(layers: &[Conv2DParams], output: &Region2D) -> Region2D {
     let mut current_output = *output;
     for layer in layers.iter().rev() {
         current_output = layer.required_input(&current_output);
@@ -103,11 +130,7 @@ pub fn required_input_for_multiple(
 }
 
 //multiple convolution output shapes
-pub fn infer_shapes(
-    layers: &[Conv2DParams],
-    height: i64,
-    width: i64,
-) -> Vec<(i64, i64)> {
+pub fn infer_shapes(layers: &[Conv2DParams], height: i64, width: i64) -> Vec<(i64, i64)> {
     let mut shapes = Vec::with_capacity(layers.len() + 1);
     shapes.push((height, width));
     let (mut current_height, mut current_width) = (height, width);
@@ -139,6 +162,7 @@ pub fn plan_tile(
         plans.push(LayerPlan {
             input: clipped,
             output: current_output,
+            padding: Padding2D::from_regions(&required, &clipped),
         });
 
         current_output = clipped;
@@ -148,12 +172,7 @@ pub fn plan_tile(
     plans
 }
 
-pub fn generate_tiles(
-    height: i64,
-    width: i64,
-    tile_height: i64,
-    tile_width: i64,
-) -> Vec<Region2D> {
+pub fn generate_tiles(height: i64, width: i64, tile_height: i64, tile_width: i64) -> Vec<Region2D> {
     assert!(tile_height > 0 && tile_width > 0);
     assert!(height >= 0 && width >= 0);
 
@@ -185,9 +204,7 @@ pub fn plan_network(
     let shapes = infer_shapes(layers, height, width);
     let (out_height, out_width) = *shapes.last().unwrap();
 
-    let tiles = generate_tiles(
-        out_height, out_width, tile_height, tile_width
-);
+    let tiles = generate_tiles(out_height, out_width, tile_height, tile_width);
     for tile in tiles {
         let layers_plan = plan_tile(layers, height, width, &tile);
         plans.push(TilePlan {
@@ -236,10 +253,16 @@ mod tests {
     fn test_required_input_2d() {
         let conv = Conv2DParams {
             y: ConvParams {
-                kernel: 3, stride: 1, padding: 1, dilation: 1,
+                kernel: 3,
+                stride: 1,
+                padding: 1,
+                dilation: 1,
             },
             x: ConvParams {
-                kernel: 5, stride: 2, padding: 2, dilation: 1,
+                kernel: 5,
+                stride: 2,
+                padding: 2,
+                dilation: 1,
             },
         };
 
@@ -273,10 +296,16 @@ mod tests {
         let layers: Vec<Conv2DParams> = (0..3)
             .map(|_| Conv2DParams {
                 y: ConvParams {
-                    kernel: 3, stride: 1, padding: 1, dilation: 1,
+                    kernel: 3,
+                    stride: 1,
+                    padding: 1,
+                    dilation: 1,
                 },
                 x: ConvParams {
-                    kernel: 3, stride: 1, padding: 1, dilation: 1,
+                    kernel: 3,
+                    stride: 1,
+                    padding: 1,
+                    dilation: 1,
                 },
             })
             .collect();
@@ -295,10 +324,7 @@ mod tests {
     }
     #[test]
     fn test_empty_chain() {
-        assert_eq!(
-            infer_shapes(&[], 512, 512),
-            vec![(512, 512)]
-        );
+        assert_eq!(infer_shapes(&[], 512, 512), vec![(512, 512)]);
     }
     #[test]
     fn test_plan_tile_boundary() {
@@ -335,6 +361,10 @@ mod tests {
             assert_eq!(plan.input.x.end, 67 - i as i64);
             assert_eq!(plan.output.y.end, 66 - i as i64);
             assert_eq!(plan.output.x.end, 66 - i as i64);
+            assert_eq!(plan.padding.top, 1);
+            assert_eq!(plan.padding.left, 1);
+            assert_eq!(plan.padding.bottom, 0);
+            assert_eq!(plan.padding.right, 0);
         }
     }
     #[test]
