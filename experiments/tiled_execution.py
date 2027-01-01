@@ -1,6 +1,42 @@
 import torch
 import torch.nn.functional as F
 import stratum_native
+import numpy as np
+import tempfile
+from pathlib import Path
+if __package__:
+    from .tensor_io import DiskSource, TensorSource, as_source
+else:
+    from tensor_io import DiskSource, TensorSource, as_source
+
+@torch.inference_mode()
+def test_disk_source():
+    torch.manual_seed(42)
+
+    model = torch.nn.Sequential(
+        torch.nn.Conv2d(1, 8, 3, padding=1),
+        torch.nn.InstanceNorm2d(8),
+        torch.nn.ReLU(),
+        torch.nn.Conv2d(8, 1, 3, padding=1),
+    )
+    model.eval()
+
+    x = torch.randn(1, 1, 151, 207)
+    reference = model(x)
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "input.npy"
+        np.save(path, x.numpy())
+
+        source = DiskSource(path)
+        actual = tiled_inference(model, source, 64, 64)
+        del source
+
+    print("Disk source error:", (actual - reference).abs().max().item())
+
+    torch.testing.assert_close(
+        actual, reference, atol=1e-5, rtol=1e-5
+    )
 
 class StreamingStats:
     def __init__(self):
@@ -63,9 +99,9 @@ def execute_conv_tile(conv, input_tile, padding):
 def execute_tile(layers, x, tile_plan, norm_stats=None):
     output_region, layer_plans = tile_plan
 
-    input_region, _, _ = layer_plans[0]
-    y0, y1, x0, x1 = input_region
-    current = x[:, :, y0:y1, x0:x1]
+    input_region = layer_plans[0][0] if layer_plans else output_region
+    source = as_source(x)
+    current = source.read_region(input_region)
 
     conv_idx = 0
     for idx, layer in enumerate(layers):
@@ -277,6 +313,7 @@ def main():
     test_streaming_stats()
     test_instance_norm()
     test_multi_norm()
+    test_disk_source()
     torch.manual_seed(42)
 
     model = torch.nn.Sequential(
