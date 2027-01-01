@@ -5,9 +5,9 @@ import numpy as np
 import tempfile
 from pathlib import Path
 if __package__:
-    from .tensor_io import DiskSource, TensorSource, as_source
+    from .tensor_io import DiskSink, DiskSource, TensorSink, as_source
 else:
-    from tensor_io import DiskSource, TensorSource, as_source
+    from tensor_io import DiskSink, DiskSource, TensorSink, as_source
 
 @torch.inference_mode()
 def test_disk_source():
@@ -128,25 +128,28 @@ def execute_tile(layers, x, tile_plan, norm_stats=None):
 
     return current
 
-def execute_network(layers, x, plans, norm_stats=None):
+def execute_network(layers, x, plans, norm_stats=None, output_path=None):
     out_height = max(plan[0][1] for plan in plans)
     out_width = max(plan[0][3] for plan in plans)
 
-    first_plan = plans[0]
-    tile = execute_tile(layers, x, first_plan, norm_stats)
-    output = tile.new_empty(
-        (tile.shape[0], tile.shape[1], out_height, out_width)
-    )
-
-    y0, y1, x0, x1 = first_plan[0]
-    output[:, :, y0:y1, x0:x1] = tile
-
-    for tile_plan in plans[1:]:
+    sink = None
+    for tile_plan in plans:
         tile = execute_tile(layers, x, tile_plan, norm_stats)
-        y0, y1, x0, x1 = tile_plan[0]
-        output[:, :, y0:y1, x0:x1] = tile
+        if sink is None:
+            shape = (
+                tile.shape[0],
+                tile.shape[1],
+                out_height,
+                out_width,
+            )
+            if output_path is None:
+                sink = TensorSink(shape, tile.dtype)
+            else:
+                sink = DiskSink(output_path, shape, tile.dtype)
+        sink.write_region(tile_plan[0], tile)
+        del tile
 
-    return output
+    return sink.finish()
 
 
 def extract_conv_specs(layers):
@@ -180,7 +183,9 @@ def extract_conv_specs(layers):
 
 
 @torch.inference_mode()
-def tiled_inference(model, x, tile_height, tile_width):
+def tiled_inference(
+    model, x, tile_height, tile_width, output_path=None
+):
     norm_stats = {}
     for idx in find_global_layers(model):
         norm_stats[idx] = collect_norm_stats(
@@ -192,7 +197,7 @@ def tiled_inference(model, x, tile_height, tile_width):
     plans = stratum_native.plan_network(
         specs, height, width, tile_height, tile_width
     )
-    return execute_network(model, x, plans, norm_stats)
+    return execute_network(model, x, plans, norm_stats, output_path)
 
 
 @torch.inference_mode()
@@ -309,11 +314,61 @@ def test_multi_norm():
             tiled, reference, atol=1e-5, rtol=1e-5
         )
 
+@torch.inference_mode()
+def test_disk_to_disk():
+    torch.manual_seed(42)
+
+    model = torch.nn.Sequential(
+        torch.nn.Conv2d(1, 8, 3, stride=2, padding=1),
+        torch.nn.InstanceNorm2d(8),
+        torch.nn.ReLU(),
+        torch.nn.Conv2d(8, 8, 3, padding=1),
+        torch.nn.InstanceNorm2d(8),
+        torch.nn.Conv2d(8, 2, 3, padding=1),
+    )
+    model.eval()
+
+    x = torch.randn(1, 1, 151, 207)
+    reference = model(x)
+
+    with tempfile.TemporaryDirectory() as directory:
+        input_path = Path(directory) / "input.npy"
+        output_path = Path(directory) / "output.npy"
+
+        np.save(input_path, x.numpy())
+
+        source = DiskSource(input_path)
+
+        result_path = tiled_inference(
+            model, source, 32, 32,
+            output_path=output_path
+        )
+
+        del source
+        actual = torch.from_numpy(np.load(result_path))
+
+    print("Disk-to-disk output shape:", actual.shape)
+    print("Disk-to-disk error:", (actual - reference).abs().max().item())
+
+    torch.testing.assert_close(
+        actual, reference, atol=1e-5, rtol=1e-5
+    )
+
+def model_device(model):
+    for param in model.parameters():
+        return param.device
+
+    for buffer in model.buffers():
+        return buffer.device
+
+    return torch.device("cpu")
+
 def main():
     test_streaming_stats()
     test_instance_norm()
     test_multi_norm()
     test_disk_source()
+    test_disk_to_disk()
     torch.manual_seed(42)
 
     model = torch.nn.Sequential(
