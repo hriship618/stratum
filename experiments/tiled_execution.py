@@ -5,9 +5,25 @@ import numpy as np
 import tempfile
 from pathlib import Path
 if __package__:
-    from .tensor_io import DiskSink, DiskSource, TensorSink, as_source
+    from .memory_planner import choose_tile_size, estimate_network_bytes
+    from .model_analysis import extract_conv_specs, find_global_layers
+    from .tensor_io import (
+        DiskSink,
+        DiskSource,
+        TensorSink,
+        TensorSource,
+        as_source,
+    )
 else:
-    from tensor_io import DiskSink, DiskSource, TensorSink, as_source
+    from memory_planner import choose_tile_size, estimate_network_bytes
+    from model_analysis import extract_conv_specs, find_global_layers
+    from tensor_io import (
+        DiskSink,
+        DiskSource,
+        TensorSink,
+        TensorSource,
+        as_source,
+    )
 
 @torch.inference_mode()
 def test_disk_source():
@@ -154,40 +170,31 @@ def execute_network(layers, x, plans, norm_stats=None, output_path=None):
     return sink.finish()
 
 
-def extract_conv_specs(layers):
-    specs = []
-
-    for layer in layers:
-        if isinstance(layer, torch.nn.Conv2d):
-            if layer.padding_mode != "zeros" or isinstance(layer.padding, str):
-                raise NotImplementedError("Unsupported padding")
-
-            k = layer.kernel_size
-            s = layer.stride
-            p = layer.padding
-            d = layer.dilation
-
-            y = (k[0], s[0], p[0], d[0])
-            x = (k[1], s[1], p[1], d[1])
-
-            specs.append((y, x))
-
-        elif isinstance(layer, (torch.nn.ReLU, torch.nn.InstanceNorm2d)):
-            continue
-
-        else:
-            raise NotImplementedError(
-                f"Unsupported layer: {type(layer).__name__}"
-            )
-
-    return specs
-
-
-
 @torch.inference_mode()
 def tiled_inference(
-    model, x, tile_height, tile_width, output_path=None
+    model,
+    x,
+    tile_height=None,
+    tile_width=None,
+    output_path=None,
+    *,
+    memory_budget_mb=None,
 ):
+    x = as_source(x)
+    if memory_budget_mb is not None:
+        if tile_height is not None or tile_width is not None:
+            raise ValueError("Specify either tile dimensions or a memory budget")
+        if isinstance(x, TensorSource) and x.tensor.device.type != "cpu":
+            raise ValueError("Memory-budgeted input must reside in RAM or on disk")
+        tile_height, tile_width = choose_tile_size(
+            model,
+            x.shape,
+            x.bytes_per_element,
+            int(memory_budget_mb * 1024**2),
+        )
+    elif tile_height is None or tile_width is None:
+        raise ValueError("Tile dimensions or memory budget required")
+
     norm_stats = {}
     for idx in find_global_layers(model):
         norm_stats[idx] = collect_norm_stats(
@@ -261,14 +268,6 @@ def test_instance_norm():
     torch.testing.assert_close(
         actual, expected, atol=1e-6, rtol=1e-5
     )
-
-def find_global_layers(layers):
-    global_layers = []
-    for idx, layer in enumerate(layers):
-        if isinstance(layer, torch.nn.InstanceNorm2d):
-            if not layer.track_running_stats:
-                global_layers.append(idx)
-    return global_layers
 
 @torch.inference_mode()
 def test_multi_norm():
@@ -357,6 +356,44 @@ def test_disk_to_disk():
         actual, reference, atol=1e-5, rtol=1e-5
     )
 
+
+@torch.inference_mode()
+def test_memory_budget():
+    torch.manual_seed(42)
+    model = torch.nn.Sequential(
+        torch.nn.Conv2d(1, 8, 3, padding=1),
+        torch.nn.InstanceNorm2d(8),
+        torch.nn.ReLU(),
+        torch.nn.Conv2d(8, 8, 3, padding=1),
+        torch.nn.InstanceNorm2d(8),
+        torch.nn.Conv2d(8, 2, 3, padding=1),
+    )
+    model.eval()
+    x = torch.randn(1, 1, 256, 384)
+    reference = model(x)
+
+    for budget in [1, 4]:
+        budget_bytes = budget * 1024**2
+        th, tw = choose_tile_size(
+            model, x.shape, x.element_size(), budget_bytes
+        )
+        estimated = estimate_network_bytes(
+            model, x.shape, th, tw, x.element_size()
+        )
+        tiled = tiled_inference(
+            model, x, memory_budget_mb=budget
+        )
+        print("Budget:", budget, "MiB")
+        print("Selected tile:", (th, tw))
+        print("Estimated memory:", estimated / 1024**2, "MiB")
+        print("Max error:", (tiled - reference).abs().max().item())
+
+        assert estimated <= budget_bytes * 0.8
+        torch.testing.assert_close(
+            tiled, reference, atol=1e-5, rtol=1e-5
+        )
+
+
 def model_device(model):
     for param in model.parameters():
         return param.device
@@ -372,6 +409,7 @@ def main():
     test_multi_norm()
     test_disk_source()
     test_disk_to_disk()
+    test_memory_budget()
     torch.manual_seed(42)
 
     model = torch.nn.Sequential(

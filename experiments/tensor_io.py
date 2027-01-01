@@ -6,6 +6,7 @@ class DiskSource:
     def __init__(self, path):
         self.array = np.load(path, mmap_mode="r")
         self.shape = self.array.shape
+        self.bytes_per_element = self.array.dtype.itemsize
 
     def read_region(self, region):
         y0, y1, x0, x1 = region
@@ -17,6 +18,7 @@ class TensorSource:
     def __init__(self, tensor):
         self.tensor = tensor
         self.shape = tensor.shape
+        self.bytes_per_element = tensor.element_size()
 
     def read_region(self, region):
         y0, y1, x0, x1 = region

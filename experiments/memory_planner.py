@@ -1,4 +1,10 @@
 import torch
+import stratum_native
+
+if __package__:
+    from .model_analysis import extract_conv_specs, find_global_layers
+else:
+    from model_analysis import extract_conv_specs, find_global_layers
 
 
 def region_area(region):
@@ -85,3 +91,95 @@ def estimate_tile_bytes(
         )
 
     return peak
+
+
+def estimate_network_bytes(
+    model,
+    input_shape,
+    tile_height,
+    tile_width,
+    bytes_per_element,
+):
+    batch_size, input_channels = input_shape[:2]
+    height, width = input_shape[-2:]
+    global_layers = find_global_layers(model)
+    peak = 0
+
+    for idx in global_layers:
+        prefix = model[:idx]
+        specs = extract_conv_specs(prefix)
+        plans = stratum_native.plan_network(
+            specs, height, width, tile_height, tile_width
+        )
+        pass_peak = max(
+            estimate_tile_bytes(
+                prefix,
+                plan,
+                batch_size,
+                input_channels,
+                bytes_per_element,
+                collecting_stats=True,
+            )
+            for plan in plans
+        )
+        peak = max(peak, pass_peak)
+
+    specs = extract_conv_specs(model)
+    plans = stratum_native.plan_network(
+        specs, height, width, tile_height, tile_width
+    )
+    final_peak = max(
+        estimate_tile_bytes(
+            model,
+            plan,
+            batch_size,
+            input_channels,
+            bytes_per_element,
+        )
+        for plan in plans
+    )
+    peak = max(peak, final_peak)
+
+    model_bytes = sum(
+        tensor.numel() * tensor.element_size()
+        for tensor in list(model.parameters()) + list(model.buffers())
+    )
+    stats_bytes = sum(
+        2 * batch_size * model[idx].num_features * 8
+        for idx in global_layers
+    )
+
+    return peak + model_bytes + stats_bytes
+
+
+def choose_tile_size(
+    model,
+    input_shape,
+    bytes_per_element,
+    budget_bytes,
+    safety_factor=0.8,
+):
+    usable_budget = budget_bytes * safety_factor
+    tile_height, tile_width = input_shape[-2:]
+
+    while True:
+        estimated_bytes = estimate_network_bytes(
+            model,
+            input_shape,
+            tile_height,
+            tile_width,
+            bytes_per_element,
+        )
+        if estimated_bytes <= usable_budget:
+            return tile_height, tile_width
+
+        if tile_height == 1 and tile_width == 1:
+            raise MemoryError(
+                f"A 1x1 tile requires {estimated_bytes} bytes, "
+                f"exceeding the usable budget of {usable_budget} bytes"
+            )
+
+        if tile_height >= tile_width and tile_height > 1:
+            tile_height = max(1, tile_height // 2)
+        else:
+            tile_width = max(1, tile_width // 2)
