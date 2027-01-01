@@ -96,12 +96,14 @@ def execute_conv_tile(conv, input_tile, padding):
     return output
 
 
-def execute_tile(layers, x, tile_plan, norm_stats=None):
+def execute_tile(layers, x, tile_plan, norm_stats=None, device=None):
     output_region, layer_plans = tile_plan
 
     input_region = layer_plans[0][0] if layer_plans else output_region
+    if device is None:
+        device = model_device(layers)
     source = as_source(x)
-    current = source.read_region(input_region)
+    current = source.read_region(input_region).to(device)
 
     conv_idx = 0
     for idx, layer in enumerate(layers):
@@ -110,7 +112,7 @@ def execute_tile(layers, x, tile_plan, norm_stats=None):
             current = execute_conv_tile(layer, current, padding)
             conv_idx += 1
         elif isinstance(layer, torch.nn.ReLU):
-            current = layer(current)
+            current = F.relu(current, inplace=False)
         elif isinstance(layer, torch.nn.InstanceNorm2d):
             if layer.training:
                 raise ValueError("Model must be in evaluation mode")
@@ -212,8 +214,9 @@ def collect_norm_stats(
     )
 
     stats = StreamingStats()
+    device = model_device(layers)
     for plan in plans:
-        stats.update(execute_tile(prefix, x, plan, norm_stats))
+        stats.update(execute_tile(prefix, x, plan, norm_stats, device))
 
     return stats.finalize()
 
