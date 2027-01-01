@@ -2,6 +2,28 @@ import torch
 import torch.nn.functional as F
 import stratum_native
 
+class StreamingStats:
+    def __init__(self):
+        self.sum = None
+        self.sq_sum = None
+        self.count = 0
+
+    def update(self, tile):
+        tile = tile.to(torch.float64)
+        if self.sum is None:
+            self.sum = tile.sum(dim=(-2, -1))
+            self.sq_sum = (tile ** 2).sum(dim=(-2, -1))
+        else:
+            self.sum += tile.sum(dim=(-2, -1))
+            self.sq_sum += (tile ** 2).sum(dim=(-2, -1))
+        self.count += tile.shape[-2] * tile.shape[-1]
+
+
+    def finalize(self):
+        mean = self.sum / self.count
+        var = torch.clamp(self.sq_sum / self.count - mean ** 2, min=0.0)
+        return mean, var
+
 
 def execute_conv_tile(conv, input_tile, padding):
     input_padded = F.pad(input_tile, padding)
@@ -98,6 +120,13 @@ def tiled_inference(model, x, tile_height, tile_width):
     )
     return execute_network(model, x, plans)
 
+def find_global_layers(layers):
+    global_layers = []
+    for idx, layer in enumerate(layers):
+        if isinstance(layer, torch.nn.InstanceNorm2d):
+            if not layer.track_running_stats:
+                global_layers.append(idx)
+    return global_layers
 
 def main():
     torch.manual_seed(42)
