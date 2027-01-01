@@ -60,7 +60,7 @@ def execute_conv_tile(conv, input_tile, padding):
     return output
 
 
-def execute_tile(layers, x, tile_plan):
+def execute_tile(layers, x, tile_plan, norm_stats=None):
     output_region, layer_plans = tile_plan
 
     input_region, _, _ = layer_plans[0]
@@ -68,13 +68,23 @@ def execute_tile(layers, x, tile_plan):
     current = x[:, :, y0:y1, x0:x1]
 
     conv_idx = 0
-    for layer in layers:
+    for idx, layer in enumerate(layers):
         if isinstance(layer, torch.nn.Conv2d):
             _, _, padding = layer_plans[conv_idx]
             current = execute_conv_tile(layer, current, padding)
             conv_idx += 1
         elif isinstance(layer, torch.nn.ReLU):
             current = layer(current)
+        elif isinstance(layer, torch.nn.InstanceNorm2d):
+            if layer.training:
+                raise ValueError("Model must be in evaluation mode")
+            if layer.track_running_stats:
+                current = layer(current)
+            else:
+                if norm_stats is None or idx not in norm_stats:
+                    raise ValueError(f"Missing global statistics for layer {idx}")
+                mean, var = norm_stats[idx]
+                current = execute_instance_norm(layer, current, mean, var)
         else:
             raise NotImplementedError(
                 f"Unsupported layer type: {type(layer).__name__}"
@@ -82,12 +92,12 @@ def execute_tile(layers, x, tile_plan):
 
     return current
 
-def execute_network(layers, x, plans):
+def execute_network(layers, x, plans, norm_stats=None):
     out_height = max(plan[0][1] for plan in plans)
     out_width = max(plan[0][3] for plan in plans)
 
     first_plan = plans[0]
-    tile = execute_tile(layers, x, first_plan)
+    tile = execute_tile(layers, x, first_plan, norm_stats)
     output = tile.new_empty(
         (tile.shape[0], tile.shape[1], out_height, out_width)
     )
@@ -96,7 +106,7 @@ def execute_network(layers, x, plans):
     output[:, :, y0:y1, x0:x1] = tile
 
     for tile_plan in plans[1:]:
-        tile = execute_tile(layers, x, tile_plan)
+        tile = execute_tile(layers, x, tile_plan, norm_stats)
         y0, y1, x0, x1 = tile_plan[0]
         output[:, :, y0:y1, x0:x1] = tile
 
@@ -121,7 +131,7 @@ def extract_conv_specs(layers):
 
             specs.append((y, x))
 
-        elif isinstance(layer, torch.nn.ReLU):
+        elif isinstance(layer, (torch.nn.ReLU, torch.nn.InstanceNorm2d)):
             continue
 
         else:
@@ -132,18 +142,27 @@ def extract_conv_specs(layers):
     return specs
 
 
+
 @torch.inference_mode()
 def tiled_inference(model, x, tile_height, tile_width):
+    norm_stats = {}
+    for idx in find_global_layers(model):
+        norm_stats[idx] = collect_norm_stats(
+            model, x, idx, tile_height, tile_width, norm_stats
+        )
+
     specs = extract_conv_specs(model)
     height, width = x.shape[-2:]
     plans = stratum_native.plan_network(
         specs, height, width, tile_height, tile_width
     )
-    return execute_network(model, x, plans)
+    return execute_network(model, x, plans, norm_stats)
 
 
 @torch.inference_mode()
-def collect_norm_stats(layers, x, norm_idx, tile_height, tile_width):
+def collect_norm_stats(
+    layers, x, norm_idx, tile_height, tile_width, norm_stats=None
+):
     prefix = layers[:norm_idx]
     specs = extract_conv_specs(prefix)
     height, width = x.shape[-2:]
@@ -153,7 +172,7 @@ def collect_norm_stats(layers, x, norm_idx, tile_height, tile_width):
 
     stats = StreamingStats()
     for plan in plans:
-        stats.update(execute_tile(prefix, x, plan))
+        stats.update(execute_tile(prefix, x, plan, norm_stats))
 
     return stats.finalize()
 
@@ -207,9 +226,57 @@ def find_global_layers(layers):
                 global_layers.append(idx)
     return global_layers
 
+@torch.inference_mode()
+def test_multi_norm():
+    torch.manual_seed(42)
+
+    model = torch.nn.Sequential(
+        torch.nn.Conv2d(
+            2, 8,
+            kernel_size=(3, 5),
+            stride=(2, 3),
+            padding=(1, 2),
+        ),
+        torch.nn.ReLU(),
+        torch.nn.InstanceNorm2d(8, affine=True),
+        torch.nn.Conv2d(
+            8, 8,
+            kernel_size=3,
+            dilation=(2, 1),
+            padding=(2, 1),
+        ),
+        torch.nn.ReLU(),
+        torch.nn.InstanceNorm2d(8),
+        torch.nn.Conv2d(8, 3, 3, padding=0),
+    )
+    model.eval()
+
+    # Test nontrivial learned normalization parameters
+    model[2].weight.uniform_(0.5, 1.5)
+    model[2].bias.uniform_(-0.2, 0.2)
+
+    x = torch.randn(2, 2, 151, 207)
+    reference = model(x)
+
+    print("Global layers:", find_global_layers(model))
+
+    for th, tw in [(23, 17), (64, 64), (100, 100)]:
+        tiled = tiled_inference(model, x, th, tw)
+        error = (tiled - reference).abs()
+
+        print("Tile size:", (th, tw))
+        print("Output shape:", tiled.shape)
+        print("Mean error:", error.mean().item())
+        print("Max error:", error.max().item())
+
+        torch.testing.assert_close(
+            tiled, reference, atol=1e-5, rtol=1e-5
+        )
+
 def main():
     test_streaming_stats()
     test_instance_norm()
+    test_multi_norm()
     torch.manual_seed(42)
 
     model = torch.nn.Sequential(
