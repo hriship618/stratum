@@ -24,6 +24,27 @@ class StreamingStats:
         var = torch.clamp(self.sq_sum / self.count - mean ** 2, min=0.0)
         return mean, var
 
+def test_streaming_stats():
+    torch.manual_seed(42)
+    x = torch.randn(2, 8, 151, 207)
+
+    stats = StreamingStats()
+
+    for y in range(0, 151, 64):
+        for z in range(0, 207, 64):
+            stats.update(x[:, :, y:y+64, z:z+64])
+
+    mean, var = stats.finalize()
+
+    reference = x.double()
+    ref_mean = reference.mean(dim=(-2, -1))
+    ref_var = reference.var(dim=(-2, -1), correction=0)
+
+    print("Mean error:", (mean - ref_mean).abs().max().item())
+    print("Variance error:", (var - ref_var).abs().max().item())
+
+    torch.testing.assert_close(mean, ref_mean)
+    torch.testing.assert_close(var, ref_var)
 
 def execute_conv_tile(conv, input_tile, padding):
     input_padded = F.pad(input_tile, padding)
@@ -120,6 +141,64 @@ def tiled_inference(model, x, tile_height, tile_width):
     )
     return execute_network(model, x, plans)
 
+
+@torch.inference_mode()
+def collect_norm_stats(layers, x, norm_idx, tile_height, tile_width):
+    prefix = layers[:norm_idx]
+    specs = extract_conv_specs(prefix)
+    height, width = x.shape[-2:]
+    plans = stratum_native.plan_network(
+        specs, height, width, tile_height, tile_width
+    )
+
+    stats = StreamingStats()
+    for plan in plans:
+        stats.update(execute_tile(prefix, x, plan))
+
+    return stats.finalize()
+
+def execute_instance_norm(layer, tile, mean, var):
+    epsilon = layer.eps
+    mean = mean[:, :, None, None]
+    var = var[:, :, None, None]
+
+    res = (tile - mean) / torch.sqrt(var + epsilon)
+
+    if layer.affine:
+        res = (
+            res * layer.weight[None, :, None, None]
+            + layer.bias[None, :, None, None]
+        )
+
+    return res.to(tile.dtype)
+
+@torch.inference_mode()
+def test_instance_norm():
+    torch.manual_seed(42)
+
+    model = torch.nn.Sequential(
+        torch.nn.Conv2d(1, 8, 3, padding=1),
+        torch.nn.ReLU(),
+        torch.nn.InstanceNorm2d(8, affine=True),
+    )
+    model.eval()
+
+    x = torch.randn(2, 1, 151, 207)
+
+    mean, var = collect_norm_stats(model, x, 2, 64, 64)
+
+    features = model[:2](x)
+    tile = features[:, :, 20:84, 30:94]
+
+    actual = execute_instance_norm(model[2], tile, mean, var)
+    expected = model[2](features)[:, :, 20:84, 30:94]
+
+    print("Norm error:", (actual - expected).abs().max().item())
+
+    torch.testing.assert_close(
+        actual, expected, atol=1e-6, rtol=1e-5
+    )
+
 def find_global_layers(layers):
     global_layers = []
     for idx, layer in enumerate(layers):
@@ -129,6 +208,8 @@ def find_global_layers(layers):
     return global_layers
 
 def main():
+    test_streaming_stats()
+    test_instance_norm()
     torch.manual_seed(42)
 
     model = torch.nn.Sequential(
